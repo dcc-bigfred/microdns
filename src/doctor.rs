@@ -169,6 +169,20 @@ pub fn print_human(w: &mut impl Write, report: &DoctorReport) -> Result<()> {
                 "  selfcheck: ok={} escalation={:?} {}",
                 d.selfcheck.ok, d.selfcheck.escalation, d.selfcheck.message
             )?;
+            writeln!(
+                w,
+                "  own-host resolve probe: {}{}",
+                if d.selfcheck.resolve_ok {
+                    "ok"
+                } else {
+                    "FAILED"
+                },
+                if d.selfcheck.resolve_failed_ifaces.is_empty() {
+                    String::new()
+                } else {
+                    format!(" on {}", d.selfcheck.resolve_failed_ifaces.join(","))
+                }
+            )?;
         }
     }
     Ok(())

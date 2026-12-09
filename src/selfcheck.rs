@@ -2,12 +2,14 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use socket2::{Domain, Protocol, Socket, Type};
 
-use crate::legacy_unicast::IfaceAddr4;
+use crate::legacy_unicast::{self, IfaceAddr4, MDNS_PORT, QTYPE_A, QTYPE_AAAA};
 use crate::mdns::{AnnounceLog, MdnsPublisher};
 
 /// IPv4 mDNS group 224.0.0.251, as it appears in `/proc/net/igmp` (LE hex).
@@ -21,10 +23,21 @@ pub struct Report {
     pub igmp_ok: bool,
     pub daemon_alive: bool,
     pub announce_fresh: bool,
+    /// The host's own `.local` name answered an end-to-end multicast query on
+    /// every used NIC (what `nss mdns_minimal` / a browser does).
+    #[serde(default = "default_true")]
+    pub resolve_ok: bool,
+    /// NICs on which the end-to-end own-host query got no answer.
+    #[serde(default)]
+    pub resolve_failed_ifaces: Vec<String>,
     pub missing_igmp_ifaces: Vec<String>,
     pub stale_services: Vec<String>,
     pub escalation: Escalation,
     pub message: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Report {
@@ -34,6 +47,8 @@ impl Default for Report {
             igmp_ok: true,
             daemon_alive: true,
             announce_fresh: true,
+            resolve_ok: true,
+            resolve_failed_ifaces: Vec::new(),
             missing_igmp_ifaces: Vec::new(),
             stale_services: Vec::new(),
             escalation: Escalation::None,
@@ -137,12 +152,149 @@ pub fn stale_announces(
     stale
 }
 
+/// How long one end-to-end probe waits for an answer per NIC.
+pub const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const PROBE_RESEND_AFTER: Duration = Duration::from_millis(600);
+const PROBE_ID: u16 = 0x6d64; // "md"
+const MDNS_GROUP_ADDR: Ipv4Addr = MDNS_GROUP_V4;
+
+/// One-shot A query as a legacy resolver sends it: ephemeral source port, QU
+/// bit clear, no authority section.
+#[must_use]
+pub fn build_probe_query(id: u16, host: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes()); // flags: standard query
+    out.extend_from_slice(&1u16.to_be_bytes()); // qdcount
+    out.extend_from_slice(&[0; 6]); // an/ns/ar
+    out.extend_from_slice(&legacy_unicast::encode_name(host));
+    out.extend_from_slice(&QTYPE_A.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // class IN
+    out
+}
+
+/// True when `packet` is a DNS response with an A/AAAA answer for `host`.
+///
+/// The transaction ID is ignored on purpose: `mdns-sd` 0.20.3 always answers
+/// with ID 0 while our own legacy responder echoes it; either proves that
+/// *something* on this host received and answered the multicast query.
+#[must_use]
+pub fn is_probe_answer(packet: &[u8], host: &str) -> bool {
+    if packet.len() < 12 {
+        return false;
+    }
+    let flags = u16::from_be_bytes([packet[2], packet[3]]);
+    if flags & 0x8000 == 0 {
+        return false;
+    }
+    let qd = u16::from_be_bytes([packet[4], packet[5]]);
+    let an = u16::from_be_bytes([packet[6], packet[7]]);
+    let want = [host.to_string()];
+    let mut pos = 12usize;
+    for _ in 0..qd {
+        if legacy_unicast::read_name(packet, &mut pos).is_none() {
+            return false;
+        }
+        pos += 4;
+    }
+    for _ in 0..an {
+        let Some(name) = legacy_unicast::read_name(packet, &mut pos) else {
+            return false;
+        };
+        if pos + 10 > packet.len() {
+            return false;
+        }
+        let rtype = u16::from_be_bytes([packet[pos], packet[pos + 1]]);
+        let rdlen = u16::from_be_bytes([packet[pos + 8], packet[pos + 9]]) as usize;
+        if (rtype == QTYPE_A || rtype == QTYPE_AAAA) && legacy_unicast::hosts_match(&want, &name) {
+            return true;
+        }
+        pos += 10 + rdlen;
+    }
+    false
+}
+
+/// Ask `224.0.0.251:5353` for `host` out of `local` and wait for any answer.
+fn probe_iface(host: &str, local: Ipv4Addr, timeout: Duration) -> bool {
+    let Ok(sock) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) else {
+        return false;
+    };
+    let bind: SocketAddr = (local, 0).into();
+    if sock.bind(&bind.into()).is_err()
+        || sock.set_multicast_if_v4(&local).is_err()
+        || sock.set_multicast_loop_v4(true).is_err()
+        || sock.set_multicast_ttl_v4(255).is_err()
+    {
+        return false;
+    }
+    let sock: UdpSocket = sock.into();
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
+    let query = build_probe_query(PROBE_ID, host);
+    let group: SocketAddr = (MDNS_GROUP_ADDR, MDNS_PORT).into();
+
+    let start = Instant::now();
+    let mut resent = false;
+    if sock.send_to(&query, group).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 2048];
+    while start.elapsed() < timeout {
+        if !resent && start.elapsed() >= PROBE_RESEND_AFTER {
+            resent = true;
+            let _ = sock.send_to(&query, group);
+        }
+        if let Ok((n, _)) = sock.recv_from(&mut buf) {
+            if is_probe_answer(&buf[..n], host) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// NICs (by name) on which `host` does not resolve end to end, probed in
+/// parallel. Empty when every NIC answered.
+///
+/// Unlike `/proc/net/igmp` (membership by *any* process) and mdns-sd's own
+/// announce events (sent by local address), this exercises the receive path a
+/// browser depends on: multicast query → this host → answer.
+#[must_use]
+pub fn probe_resolve(host: &str, want: &[IfaceAddr4], timeout: Duration) -> Vec<String> {
+    let mut targets: Vec<(&str, Ipv4Addr)> = Vec::new();
+    for a in want {
+        if !targets.iter().any(|(name, _)| *name == a.iface) {
+            targets.push((&a.iface, a.addr));
+        }
+    }
+    let mut failed = Vec::new();
+    thread::scope(|scope| {
+        let handles: Vec<_> = targets
+            .iter()
+            .map(|(name, addr)| {
+                let addr = *addr;
+                (*name, scope.spawn(move || probe_iface(host, addr, timeout)))
+            })
+            .collect();
+        for (name, handle) in handles {
+            if !handle.join().unwrap_or(false) {
+                failed.push(name.to_string());
+            }
+        }
+    });
+    failed.sort();
+    failed
+}
+
 /// Run one check against live kernel + daemon state.
+///
+/// `probe_host` is the host name (e.g. `bigfred.local.`) to resolve end to end
+/// on every NIC in `want_v4`; `None` skips that probe.
 #[must_use]
 pub fn evaluate(
     publisher: &MdnsPublisher,
     want_v4: &[IfaceAddr4],
     expected_names: &[String],
+    probe_host: Option<&str>,
     fresh_for: Duration,
     now: Instant,
 ) -> Report {
@@ -161,9 +313,14 @@ pub fn evaluate(
     } else {
         stale_announces(expected_names, publisher.announce_log(), fresh_for, now)
     };
+    let resolve_failed = match probe_host {
+        Some(host) if !want_v4.is_empty() => probe_resolve(host, want_v4, PROBE_TIMEOUT),
+        _ => Vec::new(),
+    };
+    let resolve_ok = resolve_failed.is_empty();
     let igmp_ok = missing_igmp.is_empty();
     let announce_fresh = stale.is_empty();
-    let ok = igmp_ok && daemon_alive && announce_fresh;
+    let ok = igmp_ok && daemon_alive && announce_fresh && resolve_ok;
     let message = if ok {
         "ok".into()
     } else {
@@ -180,6 +337,13 @@ pub fn evaluate(
         if !announce_fresh {
             parts.push(format!("stale announces: {}", stale.join(",")));
         }
+        if !resolve_ok {
+            parts.push(format!(
+                "own host {} did not answer a multicast query on {}",
+                probe_host.unwrap_or("?"),
+                resolve_failed.join(",")
+            ));
+        }
         parts.join("; ")
     };
     Report {
@@ -187,6 +351,8 @@ pub fn evaluate(
         igmp_ok,
         daemon_alive,
         announce_fresh,
+        resolve_ok,
+        resolve_failed_ifaces: resolve_failed,
         missing_igmp_ifaces: missing_igmp,
         stale_services: stale,
         escalation: Escalation::None,
