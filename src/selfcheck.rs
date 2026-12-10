@@ -176,8 +176,9 @@ pub fn build_probe_query(id: u16, host: &str) -> Vec<u8> {
 /// True when `packet` is a DNS response with an A/AAAA answer for `host`.
 ///
 /// The transaction ID is ignored on purpose: `mdns-sd` 0.20.3 always answers
-/// with ID 0 while our own legacy responder echoes it; either proves that
-/// *something* on this host received and answered the multicast query.
+/// with ID 0 while our legacy responder (which ignores queries from our own
+/// addresses) would echo it; either way, an answer proves that *something* on
+/// this host received and answered the multicast query.
 #[must_use]
 pub fn is_probe_answer(packet: &[u8], host: &str) -> bool {
     if packet.len() < 12 {
@@ -285,16 +286,41 @@ pub fn probe_resolve(host: &str, want: &[IfaceAddr4], timeout: Duration) -> Vec<
     failed
 }
 
-/// Run one check against live kernel + daemon state.
+/// Run the end-to-end own-host probe and fold the result into `report`.
 ///
-/// `probe_host` is the host name (e.g. `bigfred.local.`) to resolve end to end
-/// on every NIC in `want_v4`; `None` skips that probe.
+/// Kept separate from [`evaluate`] so the (up to [`PROBE_TIMEOUT`]) network
+/// wait happens without holding the publisher lock. `host` must be a hostname
+/// that mdns-sd actually serves (taken from a registered service), otherwise
+/// nothing can answer and the probe would fail forever.
+pub fn apply_probe(report: &mut Report, host: &str, want_v4: &[IfaceAddr4], timeout: Duration) {
+    if want_v4.is_empty() {
+        return;
+    }
+    let failed = probe_resolve(host, want_v4, timeout);
+    if failed.is_empty() {
+        return;
+    }
+    let part = format!(
+        "own host {host} did not answer a multicast query on {}",
+        failed.join(",")
+    );
+    report.message = if report.ok {
+        part
+    } else {
+        format!("{}; {part}", report.message)
+    };
+    report.ok = false;
+    report.resolve_ok = false;
+    report.resolve_failed_ifaces = failed;
+}
+
+/// Run one check against live kernel + daemon state (no network probe; see
+/// [`apply_probe`]).
 #[must_use]
 pub fn evaluate(
     publisher: &MdnsPublisher,
     want_v4: &[IfaceAddr4],
     expected_names: &[String],
-    probe_host: Option<&str>,
     fresh_for: Duration,
     now: Instant,
 ) -> Report {
@@ -313,14 +339,9 @@ pub fn evaluate(
     } else {
         stale_announces(expected_names, publisher.announce_log(), fresh_for, now)
     };
-    let resolve_failed = match probe_host {
-        Some(host) if !want_v4.is_empty() => probe_resolve(host, want_v4, PROBE_TIMEOUT),
-        _ => Vec::new(),
-    };
-    let resolve_ok = resolve_failed.is_empty();
     let igmp_ok = missing_igmp.is_empty();
     let announce_fresh = stale.is_empty();
-    let ok = igmp_ok && daemon_alive && announce_fresh && resolve_ok;
+    let ok = igmp_ok && daemon_alive && announce_fresh;
     let message = if ok {
         "ok".into()
     } else {
@@ -337,13 +358,6 @@ pub fn evaluate(
         if !announce_fresh {
             parts.push(format!("stale announces: {}", stale.join(",")));
         }
-        if !resolve_ok {
-            parts.push(format!(
-                "own host {} did not answer a multicast query on {}",
-                probe_host.unwrap_or("?"),
-                resolve_failed.join(",")
-            ));
-        }
         parts.join("; ")
     };
     Report {
@@ -351,8 +365,8 @@ pub fn evaluate(
         igmp_ok,
         daemon_alive,
         announce_fresh,
-        resolve_ok,
-        resolve_failed_ifaces: resolve_failed,
+        resolve_ok: true,
+        resolve_failed_ifaces: Vec::new(),
         missing_igmp_ifaces: missing_igmp,
         stale_services: stale,
         escalation: Escalation::None,

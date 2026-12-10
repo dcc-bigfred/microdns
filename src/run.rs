@@ -71,6 +71,9 @@ impl FailThrottle {
 const SETTLE: Duration = Duration::from_secs(5);
 /// A rebuild is never postponed beyond this after the first trigger.
 const SETTLE_MAX: Duration = Duration::from_secs(30);
+/// Delay of the next selfcheck after a daemon recreate, so re-registered
+/// services finish probing/announcing before the end-to-end probe runs.
+const SELFCHECK_GRACE: Duration = Duration::from_secs(10);
 /// Re-check interval while waiting for a usable IPv4 address.
 const SETTLE_NO_IP_RETRY: Duration = Duration::from_secs(1);
 
@@ -106,6 +109,10 @@ impl Settle {
         self.due.is_some_and(|d| now >= d)
     }
 
+    fn is_pending(&self) -> bool {
+        self.due.is_some()
+    }
+
     /// Time until the rebuild is due (for the main-loop sleep).
     fn until_due(&self, now: Instant) -> Option<Duration> {
         self.due.map(|d| d.saturating_duration_since(now))
@@ -130,6 +137,16 @@ impl Settle {
         }
         false
     }
+}
+
+/// Hostname mdns-sd actually serves (from a registered service), for the
+/// end-to-end selfcheck probe. `None` when nothing is registered yet.
+fn registered_probe_host(registered: &HashMap<String, ServiceEntry>) -> Option<String> {
+    let fallback = version::hostname();
+    registered
+        .values()
+        .map(|e| mdns::normalize_hostname(e.host.as_deref().unwrap_or(&fallback)))
+        .min()
 }
 
 /// Origin of a dynamic DNS-SD advertisement (not static `services[]`).
@@ -200,14 +217,16 @@ pub fn run_with_socket(config_path: &Path, ctl_socket: &Path) -> Result<()> {
 
     let stop = Arc::new(AtomicBool::new(false));
     let (reload_rx, watch_stop) = config_watch::spawn(config_path.to_path_buf())?;
-    let (iface_rx, iface_watch_stop) = match iface_watch::spawn_filtered(Arc::clone(&config)) {
-        Ok(pair) => pair,
-        Err(e) => {
-            log::warn!("iface watcher failed to start: {e}; relying on polling");
-            let (_tx, rx) = std::sync::mpsc::channel::<IfaceChange>();
-            (rx, Arc::new(AtomicBool::new(true)))
-        }
-    };
+    let answer_set = Arc::new(RwLock::new(AnswerSet::default()));
+    let (iface_rx, iface_watch_stop) =
+        match iface_watch::spawn_filtered(Arc::clone(&config), Arc::clone(&answer_set)) {
+            Ok(pair) => pair,
+            Err(e) => {
+                log::warn!("iface watcher failed to start: {e}; relying on polling");
+                let (_tx, rx) = std::sync::mpsc::channel::<IfaceChange>();
+                (rx, Arc::new(AtomicBool::new(true)))
+            }
+        };
     let (microinit_rx, microinit_watch_stop) =
         match microinit_watch::spawn(Arc::clone(&config), Arc::clone(&stop)) {
             Ok(pair) => pair,
@@ -232,7 +251,6 @@ pub fn run_with_socket(config_path: &Path, ctl_socket: &Path) -> Result<()> {
             selfcheck: Arc::clone(&selfcheck_snapshot),
         }),
     )?;
-    let answer_set = Arc::new(RwLock::new(AnswerSet::default()));
     let membership = Arc::new(MembershipRefresh::new());
     if let Err(e) = legacy_unicast::spawn_with_refresh(
         Arc::clone(&answer_set),
@@ -354,6 +372,7 @@ pub fn run_with_socket(config_path: &Path, ctl_socket: &Path) -> Result<()> {
                     if recreate_daemon {
                         registered.clear();
                         recreate_daemon = false;
+                        next_selfcheck = next_selfcheck.max(Instant::now() + SELFCHECK_GRACE);
                     }
                     mdns_thr.ok("mDNS daemon");
                 }
@@ -538,7 +557,9 @@ pub fn run_with_socket(config_path: &Path, ctl_socket: &Path) -> Result<()> {
             }
         }
 
-        if Instant::now() >= next_selfcheck {
+        // Not while a rebuild is pending or services are still probing/announcing
+        // after one: mdns-sd stays silent then, which would look like a failure.
+        if Instant::now() >= next_selfcheck && !settle.is_pending() {
             let expected: Vec<String> = last_desired
                 .static_services
                 .iter()
@@ -550,21 +571,26 @@ pub fn run_with_socket(config_path: &Path, ctl_socket: &Path) -> Result<()> {
                 &last_desired.skip_interfaces,
             );
             let fresh_for = announce_period + Duration::from_secs(15);
-            let probe_host = answer_set
-                .read()
-                .ok()
-                .and_then(|a| a.hosts.first().cloned());
             let mut report = {
                 let pub_guard = lock_mutex(&publisher);
                 crate::selfcheck::evaluate(
                     &pub_guard,
                     &want_v4,
                     &expected,
-                    probe_host.as_deref(),
                     fresh_for,
                     Instant::now(),
                 )
             };
+            // Probe without holding the publisher lock (it can wait ~1.5 s).
+            // Only a host mdns-sd really serves can answer.
+            if let Some(host) = registered_probe_host(&registered) {
+                crate::selfcheck::apply_probe(
+                    &mut report,
+                    &host,
+                    &want_v4,
+                    crate::selfcheck::PROBE_TIMEOUT,
+                );
+            }
             if report.ok {
                 selfcheck_escalation = crate::selfcheck::Escalation::None;
             } else {
@@ -1322,5 +1348,41 @@ mod tests {
             &mut last_skew,
         );
         assert_eq!(reason, WakeReason::Timeout);
+    }
+}
+
+#[cfg(test)]
+mod probe_host_tests {
+    use super::*;
+
+    fn entry(name: &str, host: Option<&str>) -> ServiceEntry {
+        ServiceEntry {
+            name: name.into(),
+            type_: "_http._tcp".into(),
+            protocol: "tcp".into(),
+            port: 80,
+            host: host.map(Into::into),
+            txt: None,
+        }
+    }
+
+    #[test]
+    fn probe_host_comes_from_registered_services_only() {
+        let mut reg = HashMap::new();
+        assert_eq!(registered_probe_host(&reg), None);
+        reg.insert("b._http._tcp.local.".into(), entry("b", Some("zeta")));
+        reg.insert("a._http._tcp.local.".into(), entry("a", Some("bigfred")));
+        assert_eq!(
+            registered_probe_host(&reg).as_deref(),
+            Some("bigfred.local.")
+        );
+    }
+
+    #[test]
+    fn selfcheck_is_deferred_while_settle_pending() {
+        let mut settle = Settle::default();
+        assert!(!settle.is_pending());
+        settle.arm(Instant::now());
+        assert!(settle.is_pending());
     }
 }
