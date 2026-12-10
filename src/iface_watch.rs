@@ -15,6 +15,7 @@
 //! events: the signal is idempotent ("something changed"), so losing duplicates
 //! under burst is safe and keeps memory bounded (§1.3 / §8.5).
 
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -24,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
+use crate::legacy_unicast::AnswerSet;
 use crate::mdns;
 use crate::sys;
 
@@ -41,19 +43,47 @@ const IFADDRMSG_LEN: usize = 8;
 const RTA_HDRLEN: usize = 4;
 
 /// Signal that interface or address state may have changed on a used NIC.
+///
+/// `device_removed` is set when the kernel reported `RTM_DELLINK` for a relevant
+/// interface: the netdev was destroyed (USB NIC re-enumerating after resume,
+/// driver reload), so every multicast membership on it is gone even if the
+/// interface later returns with the same ifindex and addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct IfaceChange;
+pub(crate) struct IfaceChange {
+    pub(crate) device_removed: bool,
+}
+
+impl IfaceChange {
+    /// Link/address state changed; the netdev still exists.
+    #[cfg(test)]
+    pub(crate) const CHANGED: Self = Self {
+        device_removed: false,
+    };
+    /// The netdev was removed (`RTM_DELLINK`).
+    #[cfg(test)]
+    pub(crate) const REMOVED: Self = Self {
+        device_removed: true,
+    };
+}
 
 /// Spawn a netlink watcher thread. Returns a receiver of change signals and a
 /// stop flag. Bind failures are retried quietly; they never crash the daemon.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn spawn() -> Result<(Receiver<IfaceChange>, Arc<AtomicBool>)> {
-    spawn_filtered(Arc::new(RwLock::new(Config::default())))
+    spawn_filtered(
+        Arc::new(RwLock::new(Config::default())),
+        Arc::new(RwLock::new(AnswerSet::default())),
+    )
 }
 
 /// Like [`spawn`], with a live config so skip/allow lists apply after reload.
+///
+/// `advertised` is the live set of NIC addresses we answer on; only the
+/// removal (`RTM_DELLINK`) of one of those interfaces counts as a device
+/// removal, so a VPN / tap / VM interface going away does not rebuild mDNS.
 pub(crate) fn spawn_filtered(
     config: Arc<RwLock<Config>>,
+    advertised: Arc<RwLock<AnswerSet>>,
 ) -> Result<(Receiver<IfaceChange>, Arc<AtomicBool>)> {
     let (tx, rx) = mpsc::sync_channel(IFACE_CHANGE_CAPACITY);
     let stop = Arc::new(AtomicBool::new(false));
@@ -62,7 +92,7 @@ pub(crate) fn spawn_filtered(
     thread::Builder::new()
         .name("iface-watch".into())
         .spawn(move || {
-            if let Err(e) = watch_loop(tx, stop_thr, config) {
+            if let Err(e) = watch_loop(tx, stop_thr, config, advertised) {
                 log::warn!("iface watcher stopped: {e}");
             }
         })
@@ -75,8 +105,15 @@ fn watch_loop(
     tx: SyncSender<IfaceChange>,
     stop: Arc<AtomicBool>,
     config: Arc<RwLock<Config>>,
+    advertised: Arc<RwLock<AnswerSet>>,
 ) -> Result<()> {
     let mut warned_bind = false;
+    // ifindexes we have advertised on. Only grows from the AnswerSet and
+    // shrinks on DELLINK, so an interface whose carrier dropped (and so left
+    // the AnswerSet) before its DELLINK is still recognised.
+    let mut known: HashSet<u32> = HashSet::new();
+    // A netlink overrun (ENOBUFS) lost events, possibly a DELLINK.
+    let mut carry_overrun = false;
 
     while !stop.load(Ordering::SeqCst) {
         let sock = match sys::open_rtnetlink(RECV_TIMEOUT) {
@@ -104,9 +141,17 @@ fn watch_loop(
         };
 
         let mut pending = false;
+        let mut pending_removed = false;
         let mut deadline = Instant::now();
+        if carry_overrun {
+            carry_overrun = false;
+            pending = true;
+            pending_removed = true;
+            deadline = Instant::now() + DEBOUNCE;
+        }
 
         while !stop.load(Ordering::SeqCst) {
+            refresh_known(&mut known, &advertised);
             let mut buf = [0u8; 8192];
             match sys::recv_netlink(&sock, &mut buf) {
                 Ok(0) => {}
@@ -117,28 +162,51 @@ fn watch_loop(
                         .unwrap_or_default();
                     if netlink_is_relevant(&buf[..n], &allow, &skip) {
                         pending = true;
+                        pending_removed |=
+                            take_device_removed(&buf[..n], &allow, &skip, &mut known);
                         deadline = Instant::now() + DEBOUNCE;
+                        log::debug!(
+                            "iface watcher: relevant netlink event (device_removed={pending_removed})"
+                        );
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => {
                     log::warn!("iface watcher: recv failed: {e}; rebinding");
+                    // Events were dropped: assume the worst, once rebound.
+                    carry_overrun = e.raw_os_error() == Some(libc::ENOBUFS);
                     break;
                 }
             }
 
             if pending && Instant::now() >= deadline {
+                let (allow, skip) = config
+                    .read()
+                    .map(|c| (c.interfaces.clone(), c.skip_interfaces.clone()))
+                    .unwrap_or_default();
                 loop {
                     buf = [0u8; 8192];
                     match sys::recv_netlink(&sock, &mut buf) {
                         Ok(0) => break,
-                        Ok(_) => {}
+                        // Drained events are coalesced into this signal, but a
+                        // DELLINK among them must not be lost.
+                        Ok(n) => {
+                            pending_removed |=
+                                take_device_removed(&buf[..n], &allow, &skip, &mut known)
+                        }
                         Err(_) => break,
                     }
                 }
-                pending = false;
-                match tx.try_send(IfaceChange) {
-                    Ok(()) => {}
+                let signal = IfaceChange {
+                    device_removed: pending_removed,
+                };
+                match tx.try_send(signal) {
+                    Ok(()) => {
+                        pending = false;
+                        pending_removed = false;
+                    }
+                    // Keep the pending state (and the removal flag) and retry
+                    // on the next pass instead of dropping a device removal.
                     Err(TrySendError::Full(_)) => {}
                     Err(TrySendError::Disconnected(_)) => return Ok(()),
                 }
@@ -168,9 +236,64 @@ pub(crate) fn netlink_is_relevant(buf: &[u8], allow: &[String], skip: &[String])
     false
 }
 
+/// Add every ifindex currently in the advertised set to `known`.
+fn refresh_known(known: &mut HashSet<u32>, advertised: &RwLock<AnswerSet>) {
+    if let Ok(a) = advertised.read() {
+        known.extend(a.v4.iter().map(|x| x.ifindex));
+        known.extend(a.v6.iter().map(|x| x.ifindex));
+    }
+}
+
+/// True when `buf` contains `RTM_DELLINK` for an interface we advertised on
+/// (its ifindex is in `known`). Consumed ifindexes are removed from `known`.
+///
+/// Bridge-family DELLINKs (`AF_BRIDGE`, a port leaving a bridge) are not
+/// netdev removals and are ignored.
+#[must_use]
+pub(crate) fn take_device_removed(
+    buf: &[u8],
+    allow: &[String],
+    skip: &[String],
+    known: &mut HashSet<u32>,
+) -> bool {
+    let mut removed = false;
+    for ev in parse_netlink_events(buf) {
+        if !ev.removed || ev.family != libc::AF_UNSPEC as u8 {
+            continue;
+        }
+        // DELLINK carries IFLA_IFNAME; the sysfs entry is already gone, so an
+        // empty name cannot be resolved and is treated as relevant.
+        let name_ok = ev.name.is_empty() || mdns::iface_name_relevant(&ev.name, allow, skip);
+        if known.remove(&ev.ifindex) && name_ok {
+            removed = true;
+        }
+    }
+    removed
+}
+
 /// Parse interface index + name from a netlink route dump / event buffer.
 #[must_use]
 pub(crate) fn parse_netlink_ifaces(buf: &[u8]) -> Vec<(u32, String)> {
+    parse_netlink_events(buf)
+        .into_iter()
+        .map(|ev| (ev.ifindex, ev.name))
+        .collect()
+}
+
+/// One parsed link/address netlink event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NlIfaceEvent {
+    pub(crate) ifindex: u32,
+    pub(crate) name: String,
+    /// `RTM_DELLINK`: the netdev itself was destroyed.
+    pub(crate) removed: bool,
+    /// `ifi_family` of the link message (`AF_UNSPEC` for real netdevs).
+    pub(crate) family: u8,
+}
+
+/// Parse interface events (index, name, removal) from a netlink buffer.
+#[must_use]
+pub(crate) fn parse_netlink_events(buf: &[u8]) -> Vec<NlIfaceEvent> {
     let mut out = Vec::new();
     let mut off = 0usize;
     while off + NLMSG_HDRLEN <= buf.len() {
@@ -188,14 +311,24 @@ pub(crate) fn parse_netlink_ifaces(buf: &[u8]) -> Vec<(u32, String)> {
                 let name =
                     rta_str(&payload[IFINFOMSG_LEN..], libc::IFLA_IFNAME).unwrap_or_default();
                 if ifindex != 0 {
-                    out.push((ifindex, name));
+                    out.push(NlIfaceEvent {
+                        ifindex,
+                        name,
+                        removed: nlmsg_type == libc::RTM_DELLINK,
+                        family: payload[0],
+                    });
                 }
             }
             libc::RTM_NEWADDR | libc::RTM_DELADDR if payload.len() >= IFADDRMSG_LEN => {
                 let ifindex = u32::from_ne_bytes(payload[4..8].try_into().unwrap_or([0; 4]));
                 let name = rta_str(&payload[IFADDRMSG_LEN..], libc::IFA_LABEL).unwrap_or_default();
                 if ifindex != 0 {
-                    out.push((ifindex, name));
+                    out.push(NlIfaceEvent {
+                        ifindex,
+                        name,
+                        removed: false,
+                        family: 0,
+                    });
                 }
             }
             _ => {}
@@ -240,18 +373,22 @@ fn name_for_ifindex(ifindex: u32) -> Option<String> {
     None
 }
 
-/// Drain any pending iface-change signals (for tests / main-loop coalescing).
+/// Drain any pending iface-change signals (tests).
+#[cfg(test)]
 pub(crate) fn drain(rx: &Receiver<IfaceChange>) {
     while rx.try_recv().is_ok() {}
 }
 
-/// Wait up to `timeout` for an iface-change, draining coalesced extras.
+/// Wait up to `timeout` for an iface-change, merging coalesced extras
+/// (`device_removed` is OR-ed so a removal is never lost to coalescing).
 pub(crate) fn recv_timeout(
     rx: &Receiver<IfaceChange>,
     timeout: Duration,
 ) -> std::result::Result<IfaceChange, RecvTimeoutError> {
-    let signal = rx.recv_timeout(timeout)?;
-    drain(rx);
+    let mut signal = rx.recv_timeout(timeout)?;
+    while let Ok(extra) = rx.try_recv() {
+        signal.device_removed |= extra.device_removed;
+    }
     Ok(signal)
 }
 
@@ -316,6 +453,129 @@ mod tests {
     fn parse_newlink_extracts_name() {
         let buf = link_event(2, "eth0");
         assert_eq!(parse_netlink_ifaces(&buf), vec![(2, "eth0".into())]);
+    }
+
+    fn dellink_event(ifindex: i32, name: &str) -> Vec<u8> {
+        let mut payload = ifinfomsg(ifindex);
+        let mut name_bytes = name.as_bytes().to_vec();
+        name_bytes.push(0);
+        payload.extend_from_slice(&encode_rta(libc::IFLA_IFNAME, &name_bytes));
+        encode_nlmsg(libc::RTM_DELLINK, &payload)
+    }
+
+    fn known(ids: &[u32]) -> HashSet<u32> {
+        ids.iter().copied().collect()
+    }
+
+    #[test]
+    fn dellink_marks_advertised_device_removed() {
+        let buf = dellink_event(4, "enp14s0u1u2");
+        assert!(netlink_is_relevant(&buf, &[], &[]));
+        let mut k = known(&[4]);
+        assert!(take_device_removed(&buf, &[], &[], &mut k));
+        assert!(k.is_empty(), "consumed ifindex is forgotten");
+        let events = parse_netlink_events(&buf);
+        assert_eq!(events.len(), 1);
+        assert!(events[0].removed);
+    }
+
+    #[test]
+    fn dellink_of_unadvertised_iface_is_ignored() {
+        // tun0 / wg0 / vnet*: never in the AnswerSet.
+        let mut k = known(&[4]);
+        assert!(!take_device_removed(
+            &dellink_event(9, "tun0"),
+            &[],
+            &[],
+            &mut k
+        ));
+        assert_eq!(k, known(&[4]));
+    }
+
+    #[test]
+    fn bridge_family_dellink_is_ignored() {
+        let mut payload = ifinfomsg(4);
+        payload[0] = libc::AF_BRIDGE as u8;
+        let mut name = b"eth0".to_vec();
+        name.push(0);
+        payload.extend_from_slice(&encode_rta(libc::IFLA_IFNAME, &name));
+        let buf = encode_nlmsg(libc::RTM_DELLINK, &payload);
+        let mut k = known(&[4]);
+        assert!(!take_device_removed(&buf, &[], &[], &mut k));
+    }
+
+    #[test]
+    fn newlink_and_newaddr_are_not_device_removed() {
+        let mut k = known(&[4]);
+        assert!(!take_device_removed(
+            &link_event(4, "eth0"),
+            &[],
+            &[],
+            &mut k
+        ));
+        assert!(!take_device_removed(
+            &addr_event(4, "eth0"),
+            &[],
+            &[],
+            &mut k
+        ));
+    }
+
+    #[test]
+    fn dellink_on_skipped_iface_is_ignored() {
+        let mut k = known(&[10, 3]);
+        assert!(!take_device_removed(
+            &dellink_event(10, "veth0abc"),
+            &[],
+            &[],
+            &mut k
+        ));
+        assert!(!take_device_removed(
+            &dellink_event(3, "wlan0"),
+            &[],
+            &["wlan".into()],
+            &mut k
+        ));
+    }
+
+    #[test]
+    fn dellink_found_among_multiple_messages() {
+        let mut buf = link_event(4, "eth0");
+        buf.extend_from_slice(&dellink_event(4, "eth0"));
+        assert!(take_device_removed(&buf, &[], &[], &mut known(&[4])));
+    }
+
+    #[test]
+    fn refresh_known_collects_v4_and_v6_ifindexes() {
+        use crate::legacy_unicast::{IfaceAddr4, IfaceAddr6};
+        let set = RwLock::new(AnswerSet {
+            v4: vec![IfaceAddr4 {
+                iface: "eth0".into(),
+                addr: "192.0.2.1".parse().unwrap(),
+                mask: "255.255.255.0".parse().unwrap(),
+                ifindex: 4,
+            }],
+            v6: vec![IfaceAddr6 {
+                iface: "wlan0".into(),
+                addr: "fd00::1".parse().unwrap(),
+                ifindex: 3,
+            }],
+            ..AnswerSet::default()
+        });
+        let mut k = HashSet::new();
+        refresh_known(&mut k, &set);
+        assert_eq!(k, known(&[3, 4]));
+    }
+
+    #[test]
+    fn recv_timeout_merges_device_removed_flag() {
+        let (tx, rx) = mpsc::sync_channel(4);
+        tx.send(IfaceChange::CHANGED).unwrap();
+        tx.send(IfaceChange::REMOVED).unwrap();
+        tx.send(IfaceChange::CHANGED).unwrap();
+        let got = recv_timeout(&rx, Duration::from_millis(50)).unwrap();
+        assert!(got.device_removed);
+        assert!(rx.try_recv().is_err(), "extras must be drained");
     }
 
     #[test]

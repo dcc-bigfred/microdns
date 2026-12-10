@@ -66,6 +66,89 @@ impl FailThrottle {
     }
 }
 
+/// Quiet period after a suspend or netdev removal before the mDNS sockets are
+/// rebuilt: the NIC (USB dock, Wi-Fi) usually comes back a few seconds later.
+const SETTLE: Duration = Duration::from_secs(5);
+/// A rebuild is never postponed beyond this after the first trigger.
+const SETTLE_MAX: Duration = Duration::from_secs(30);
+/// Delay of the next selfcheck after a daemon recreate, so re-registered
+/// services finish probing/announcing before the end-to-end probe runs.
+const SELFCHECK_GRACE: Duration = Duration::from_secs(10);
+/// Re-check interval while waiting for a usable IPv4 address.
+const SETTLE_NO_IP_RETRY: Duration = Duration::from_secs(1);
+
+/// Deferred "rebuild after the network settled" timer.
+///
+/// A suspend, or `RTM_DELLINK` of an advertised NIC, destroys multicast
+/// membership on that netdev. The device may return within seconds with the
+/// *same* ifindex and addresses, which neither `mdns-sd` (its IP poll keys on
+/// ifindex + address) nor our membership bookkeeping can see as a change. So
+/// once things stop moving we rebuild the sockets once, from scratch.
+#[derive(Debug, Default)]
+struct Settle {
+    first: Option<Instant>,
+    due: Option<Instant>,
+}
+
+impl Settle {
+    /// Start (or extend) the quiet period. Capped at [`SETTLE_MAX`] from the
+    /// first trigger so a flapping link cannot postpone the rebuild forever.
+    fn arm(&mut self, now: Instant) {
+        let first = *self.first.get_or_insert(now);
+        self.due = Some((now + SETTLE).min(first + SETTLE_MAX));
+    }
+
+    /// Extend the quiet period on further link activity, if already armed.
+    fn bump(&mut self, now: Instant) {
+        if self.first.is_some() {
+            self.arm(now);
+        }
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        self.due.is_some_and(|d| now >= d)
+    }
+
+    fn is_pending(&self) -> bool {
+        self.due.is_some()
+    }
+
+    /// Time until the rebuild is due (for the main-loop sleep).
+    fn until_due(&self, now: Instant) -> Option<Duration> {
+        self.due.map(|d| d.saturating_duration_since(now))
+    }
+
+    /// True once when the rebuild should happen now. With no usable IPv4 the
+    /// rebuild is postponed (a rebuild without any NIC would be pointless) until
+    /// [`SETTLE_MAX`] after the first trigger, then abandoned.
+    fn take_due(&mut self, now: Instant, have_ipv4: bool) -> bool {
+        if !self.is_due(now) {
+            return false;
+        }
+        if have_ipv4 {
+            *self = Self::default();
+            return true;
+        }
+        match self.first {
+            Some(first) if now < first + SETTLE_MAX => {
+                self.due = Some(now + SETTLE_NO_IP_RETRY);
+            }
+            _ => *self = Self::default(),
+        }
+        false
+    }
+}
+
+/// Hostname mdns-sd actually serves (from a registered service), for the
+/// end-to-end selfcheck probe. `None` when nothing is registered yet.
+fn registered_probe_host(registered: &HashMap<String, ServiceEntry>) -> Option<String> {
+    let fallback = version::hostname();
+    registered
+        .values()
+        .map(|e| mdns::normalize_hostname(e.host.as_deref().unwrap_or(&fallback)))
+        .min()
+}
+
 /// Origin of a dynamic DNS-SD advertisement (not static `services[]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DynSource {
@@ -134,14 +217,16 @@ pub fn run_with_socket(config_path: &Path, ctl_socket: &Path) -> Result<()> {
 
     let stop = Arc::new(AtomicBool::new(false));
     let (reload_rx, watch_stop) = config_watch::spawn(config_path.to_path_buf())?;
-    let (iface_rx, iface_watch_stop) = match iface_watch::spawn_filtered(Arc::clone(&config)) {
-        Ok(pair) => pair,
-        Err(e) => {
-            log::warn!("iface watcher failed to start: {e}; relying on polling");
-            let (_tx, rx) = std::sync::mpsc::channel::<IfaceChange>();
-            (rx, Arc::new(AtomicBool::new(true)))
-        }
-    };
+    let answer_set = Arc::new(RwLock::new(AnswerSet::default()));
+    let (iface_rx, iface_watch_stop) =
+        match iface_watch::spawn_filtered(Arc::clone(&config), Arc::clone(&answer_set)) {
+            Ok(pair) => pair,
+            Err(e) => {
+                log::warn!("iface watcher failed to start: {e}; relying on polling");
+                let (_tx, rx) = std::sync::mpsc::channel::<IfaceChange>();
+                (rx, Arc::new(AtomicBool::new(true)))
+            }
+        };
     let (microinit_rx, microinit_watch_stop) =
         match microinit_watch::spawn(Arc::clone(&config), Arc::clone(&stop)) {
             Ok(pair) => pair,
@@ -166,7 +251,6 @@ pub fn run_with_socket(config_path: &Path, ctl_socket: &Path) -> Result<()> {
             selfcheck: Arc::clone(&selfcheck_snapshot),
         }),
     )?;
-    let answer_set = Arc::new(RwLock::new(AnswerSet::default()));
     let membership = Arc::new(MembershipRefresh::new());
     if let Err(e) = legacy_unicast::spawn_with_refresh(
         Arc::clone(&answer_set),
@@ -201,6 +285,7 @@ pub fn run_with_socket(config_path: &Path, ctl_socket: &Path) -> Result<()> {
     let mut registered: HashMap<String, ServiceEntry> = HashMap::new();
     let mut force_reannounce = false;
     let mut recreate_daemon = false;
+    let mut settle = Settle::default();
     let mut last_skew = sys::boottime_monotonic_skew();
     let mut next_periodic = Instant::now()
         + Duration::from_millis(
@@ -230,10 +315,28 @@ pub fn run_with_socket(config_path: &Path, ctl_socket: &Path) -> Result<()> {
                 &membership,
                 &mut force_reannounce,
                 &mut recreate_daemon,
+                &mut settle,
+                Instant::now(),
             );
         }
 
         let cfg = shared.config.read().map(|c| c.clone()).unwrap_or_default();
+
+        // Deferred rebuild: the network has been quiet since a suspend / netdev
+        // removal, so sockets and IGMP membership are rebuilt on the *final*
+        // device state (the NIC may have come back with the same ifindex + IP).
+        if settle.is_due(Instant::now()) {
+            let have_ipv4 =
+                !mdns::preferred_ipv4_addrs(&cfg.interfaces, &cfg.skip_interfaces).is_empty();
+            if settle.take_due(Instant::now(), have_ipv4) {
+                log::info!(
+                    "network settled after suspend/device removal; rebuilding mDNS sockets and multicast membership"
+                );
+                membership.request_rebind();
+                recreate_daemon = true;
+                force_reannounce = true;
+            }
+        }
         drain_microinit(&microinit_rx, &mut last_microinit);
         if !cfg.microinit.enabled {
             last_microinit = None;
@@ -269,6 +372,7 @@ pub fn run_with_socket(config_path: &Path, ctl_socket: &Path) -> Result<()> {
                     if recreate_daemon {
                         registered.clear();
                         recreate_daemon = false;
+                        next_selfcheck = next_selfcheck.max(Instant::now() + SELFCHECK_GRACE);
                     }
                     mdns_thr.ok("mDNS daemon");
                 }
@@ -286,6 +390,8 @@ pub fn run_with_socket(config_path: &Path, ctl_socket: &Path) -> Result<()> {
                         &membership,
                         &mut force_reannounce,
                         &mut recreate_daemon,
+                        &mut settle,
+                        Instant::now(),
                     );
                     continue;
                 }
@@ -451,7 +557,9 @@ pub fn run_with_socket(config_path: &Path, ctl_socket: &Path) -> Result<()> {
             }
         }
 
-        if Instant::now() >= next_selfcheck {
+        // Not while a rebuild is pending or services are still probing/announcing
+        // after one: mdns-sd stays silent then, which would look like a failure.
+        if Instant::now() >= next_selfcheck && !settle.is_pending() {
             let expected: Vec<String> = last_desired
                 .static_services
                 .iter()
@@ -473,6 +581,16 @@ pub fn run_with_socket(config_path: &Path, ctl_socket: &Path) -> Result<()> {
                     Instant::now(),
                 )
             };
+            // Probe without holding the publisher lock (it can wait ~1.5 s).
+            // Only a host mdns-sd really serves can answer.
+            if let Some(host) = registered_probe_host(&registered) {
+                crate::selfcheck::apply_probe(
+                    &mut report,
+                    &host,
+                    &want_v4,
+                    crate::selfcheck::PROBE_TIMEOUT,
+                );
+            }
             if report.ok {
                 selfcheck_escalation = crate::selfcheck::Escalation::None;
             } else {
@@ -487,6 +605,9 @@ pub fn run_with_socket(config_path: &Path, ctl_socket: &Path) -> Result<()> {
                             "selfcheck still failing; recreating mDNS daemon: {}",
                             report.message
                         );
+                        // Also rebuild the legacy responder sockets and IGMP
+                        // membership, not only the mdns-sd daemon.
+                        membership.request_rebind();
                         recreate_daemon = true;
                         force_reannounce = true;
                         selfcheck_escalation = crate::selfcheck::Escalation::RecreateDaemon;
@@ -526,10 +647,14 @@ pub fn run_with_socket(config_path: &Path, ctl_socket: &Path) -> Result<()> {
         } else {
             retry.iface_ms.min(retry.mdns_ms)
         };
+        let until_settle = settle
+            .until_due(Instant::now())
+            .map_or(u64::MAX, |d| d.as_millis() as u64);
         let sleep_ms = sleep_ms
             .min(until_periodic)
             .min(until_burst)
-            .min(until_selfcheck);
+            .min(until_selfcheck)
+            .min(until_settle);
         let reason = sleep_or_iface(
             &iface_rx,
             &microinit_rx,
@@ -542,6 +667,8 @@ pub fn run_with_socket(config_path: &Path, ctl_socket: &Path) -> Result<()> {
             &membership,
             &mut force_reannounce,
             &mut recreate_daemon,
+            &mut settle,
+            Instant::now(),
         );
     }
 
@@ -896,6 +1023,9 @@ fn log_detected_interfaces(answers: &AnswerSet) {
 pub(crate) enum WakeReason {
     Timeout,
     IfaceChange,
+    /// `RTM_DELLINK` on an advertised NIC: the netdev (and its multicast
+    /// membership) was destroyed and may return identical.
+    IfaceRemoved,
     Suspend,
     Shutdown,
     Microinit,
@@ -906,9 +1036,21 @@ fn apply_wake(
     membership: &MembershipRefresh,
     force_reannounce: &mut bool,
     recreate_daemon: &mut bool,
+    settle: &mut Settle,
+    now: Instant,
 ) {
     match reason {
-        WakeReason::IfaceChange => {
+        WakeReason::IfaceChange | WakeReason::IfaceRemoved => {
+            if reason == WakeReason::IfaceRemoved {
+                log::info!(
+                    "network device removed (RTM_DELLINK); will rebuild mDNS membership once the network settles"
+                );
+                settle.arm(now);
+            } else {
+                // Further link activity while a rebuild is pending: wait for it
+                // to quiet down so the rebuild sees the final device state.
+                settle.bump(now);
+            }
             // Suspend already queued a full rebind+recreate; don't bump epoch
             // again for a follow-up netlink event (link flap after wake).
             if *recreate_daemon {
@@ -924,6 +1066,9 @@ fn apply_wake(
             membership.request_rebind();
             *recreate_daemon = true;
             *force_reannounce = true;
+            // The NIC (USB dock / Wi-Fi) is usually still coming back: rebuild
+            // again once the network has been quiet for SETTLE.
+            settle.arm(now);
         }
         WakeReason::Timeout | WakeReason::Shutdown | WakeReason::Microinit => {}
     }
@@ -975,14 +1120,21 @@ fn sleep_or_iface(
         let until_skew = next_skew_check.saturating_duration_since(Instant::now());
         let slice = remaining.min(IFACE_POLL_SLICE).min(until_skew);
         match iface_watch::recv_timeout(iface_rx, slice) {
-            Ok(IfaceChange) => {
+            Ok(change) => {
                 let now_skew = sys::boottime_monotonic_skew();
                 if sys::suspend_detected(*last_skew, now_skew) {
                     *last_skew = now_skew;
                     return WakeReason::Suspend;
                 }
-                log::debug!("iface change signaled; refreshing");
-                return WakeReason::IfaceChange;
+                log::debug!(
+                    "iface change signaled (device_removed={}); refreshing",
+                    change.device_removed
+                );
+                return if change.device_removed {
+                    WakeReason::IfaceRemoved
+                } else {
+                    WakeReason::IfaceChange
+                };
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -1011,16 +1163,105 @@ mod tests {
         let membership = MembershipRefresh::new();
         let mut force = false;
         let mut recreate = false;
+        let mut settle = Settle::default();
         apply_wake(
             WakeReason::IfaceChange,
             &membership,
             &mut force,
             &mut recreate,
+            &mut settle,
+            Instant::now(),
         );
         assert!(force);
         assert!(!recreate);
         assert_eq!(membership.epoch(), 0);
         assert!(!membership.take_rebind());
+        assert!(
+            settle.due.is_none(),
+            "plain link activity must not schedule a rebuild"
+        );
+    }
+
+    #[test]
+    fn iface_removed_defers_rebuild_without_immediate_rejoin() {
+        let membership = MembershipRefresh::new();
+        let mut force = false;
+        let mut recreate = false;
+        let mut settle = Settle::default();
+        let now = Instant::now();
+        apply_wake(
+            WakeReason::IfaceRemoved,
+            &membership,
+            &mut force,
+            &mut recreate,
+            &mut settle,
+            now,
+        );
+        assert!(force);
+        assert!(!recreate, "rebuild is deferred until the network settles");
+        assert_eq!(membership.epoch(), 0);
+        assert!(!membership.take_rebind());
+        assert!(settle.due.is_some());
+    }
+
+    #[test]
+    fn settle_arms_after_suspend_and_bump_extends_only_when_armed() {
+        let t0 = Instant::now();
+        let mut settle = Settle::default();
+        settle.bump(t0);
+        assert!(settle.due.is_none(), "bump without arm is a no-op");
+
+        settle.arm(t0);
+        assert_eq!(settle.due, Some(t0 + SETTLE));
+        let t1 = t0 + Duration::from_secs(3);
+        settle.bump(t1);
+        assert_eq!(settle.due, Some(t1 + SETTLE));
+    }
+
+    #[test]
+    fn settle_extension_is_capped_from_first_trigger() {
+        let t0 = Instant::now();
+        let mut settle = Settle::default();
+        settle.arm(t0);
+        // A flapping link keeps bumping; the deadline must not run away.
+        let late = t0 + SETTLE_MAX - Duration::from_secs(1);
+        settle.bump(late);
+        assert_eq!(settle.due, Some(t0 + SETTLE_MAX));
+    }
+
+    #[test]
+    fn settle_take_due_fires_once_with_ipv4() {
+        let t0 = Instant::now();
+        let mut settle = Settle::default();
+        settle.arm(t0);
+        assert!(
+            !settle.take_due(t0 + Duration::from_secs(1), true),
+            "not yet"
+        );
+        assert!(settle.take_due(t0 + SETTLE, true));
+        assert!(!settle.take_due(t0 + SETTLE * 2, true), "fires only once");
+        assert!(settle.until_due(t0).is_none());
+    }
+
+    #[test]
+    fn settle_waits_for_ipv4_then_gives_up() {
+        let t0 = Instant::now();
+        let mut settle = Settle::default();
+        settle.arm(t0);
+        // Due, but no NIC with an address yet: postponed, still armed.
+        assert!(!settle.take_due(t0 + SETTLE, false));
+        assert!(settle.due.is_some());
+        // The NIC shows up later: fires.
+        assert!(settle.take_due(t0 + SETTLE + SETTLE_NO_IP_RETRY, true));
+
+        // Never gets an address: abandoned after SETTLE_MAX.
+        settle.arm(t0);
+        let mut now = t0 + SETTLE;
+        while settle.due.is_some() && now < t0 + SETTLE_MAX + Duration::from_secs(5) {
+            assert!(!settle.take_due(now, false));
+            now += SETTLE_NO_IP_RETRY;
+        }
+        assert!(settle.due.is_none(), "must stop retrying after SETTLE_MAX");
     }
 
     #[test]
@@ -1028,11 +1269,23 @@ mod tests {
         let membership = MembershipRefresh::new();
         let mut force = false;
         let mut recreate = false;
-        apply_wake(WakeReason::Suspend, &membership, &mut force, &mut recreate);
+        let mut settle = Settle::default();
+        apply_wake(
+            WakeReason::Suspend,
+            &membership,
+            &mut force,
+            &mut recreate,
+            &mut settle,
+            Instant::now(),
+        );
         assert!(force);
         assert!(recreate);
         assert_eq!(membership.epoch(), 1);
         assert!(membership.take_rebind());
+        assert!(
+            settle.due.is_some(),
+            "suspend must schedule a second rebuild once the NIC is back"
+        );
     }
 
     #[test]
@@ -1040,12 +1293,23 @@ mod tests {
         let membership = MembershipRefresh::new();
         let mut force = false;
         let mut recreate = false;
-        apply_wake(WakeReason::Suspend, &membership, &mut force, &mut recreate);
+        let mut settle = Settle::default();
+        let now = Instant::now();
+        apply_wake(
+            WakeReason::Suspend,
+            &membership,
+            &mut force,
+            &mut recreate,
+            &mut settle,
+            now,
+        );
         apply_wake(
             WakeReason::IfaceChange,
             &membership,
             &mut force,
             &mut recreate,
+            &mut settle,
+            now,
         );
         assert_eq!(membership.epoch(), 1);
         assert!(recreate);
@@ -1056,7 +1320,7 @@ mod tests {
     #[test]
     fn sleep_returns_iface_change() {
         let (tx, rx) = mpsc::sync_channel(1);
-        tx.send(IfaceChange).unwrap();
+        tx.send(IfaceChange::CHANGED).unwrap();
         let mi_feed = microinit_watch::WatchFeed::disconnected();
         let mut last_microinit = None;
         let mut last_skew = sys::boottime_monotonic_skew();
@@ -1084,5 +1348,41 @@ mod tests {
             &mut last_skew,
         );
         assert_eq!(reason, WakeReason::Timeout);
+    }
+}
+
+#[cfg(test)]
+mod probe_host_tests {
+    use super::*;
+
+    fn entry(name: &str, host: Option<&str>) -> ServiceEntry {
+        ServiceEntry {
+            name: name.into(),
+            type_: "_http._tcp".into(),
+            protocol: "tcp".into(),
+            port: 80,
+            host: host.map(Into::into),
+            txt: None,
+        }
+    }
+
+    #[test]
+    fn probe_host_comes_from_registered_services_only() {
+        let mut reg = HashMap::new();
+        assert_eq!(registered_probe_host(&reg), None);
+        reg.insert("b._http._tcp.local.".into(), entry("b", Some("zeta")));
+        reg.insert("a._http._tcp.local.".into(), entry("a", Some("bigfred")));
+        assert_eq!(
+            registered_probe_host(&reg).as_deref(),
+            Some("bigfred.local.")
+        );
+    }
+
+    #[test]
+    fn selfcheck_is_deferred_while_settle_pending() {
+        let mut settle = Settle::default();
+        assert!(!settle.is_pending());
+        settle.arm(Instant::now());
+        assert!(settle.is_pending());
     }
 }

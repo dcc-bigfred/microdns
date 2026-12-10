@@ -34,8 +34,18 @@ per receiving interface so a WiFi client gets the WiFi address.
   a 1/2/4/8 s burst after a real advertisement change. Re-register never sends
   a goodbye (TTL 0); `unregister` is only used when a service is actually gone.
 - Self-check every `selfcheck.periodMs` (default 60 s): IGMP 224.0.0.251 on
-  used NICs, mdns-sd thread alive, recent `Announce` events. Escalates
-  re-announce → daemon recreate.
+  used NICs, mdns-sd thread alive, recent `Announce` events, and an end-to-end
+  probe that resolves the host's own `.local` name via a multicast query on each
+  used NIC (what a browser / `nss mdns_minimal` does; `/proc/net/igmp` alone is
+  not enough, since any process's membership counts). Escalates re-announce →
+  daemon recreate (mdns-sd **and** the legacy responder sockets).
+- Suspend/resume and NIC re-enumeration: a USB/dock NIC can be destroyed and
+  come back seconds later with the *same* ifindex and IP, which loses its
+  multicast membership without any address change for `mdns-sd` or us to see.
+  On suspend and on `RTM_DELLINK` of an advertised NIC, microdns waits until the
+  network has been quiet for 5 s (max 30 s, and until an IPv4 is present), then
+  rebuilds the mDNS daemon, sockets and IGMP membership once. A plain link flap
+  or address change still only re-announces (no IGMP leave+join).
 - Optional Z21 UDP LAN discovery beacon (LAN_GET_SERIAL_NUMBER reply broadcast)
 - Unix control socket (`$DATA_DIR/run/microdns.sock`): `microdns services list`
   and `microdns doctor` query the live daemon

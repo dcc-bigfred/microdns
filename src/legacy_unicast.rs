@@ -163,7 +163,8 @@ fn run_loop(
     let mut warned_bind = false;
     let mut sock_v4: Option<Socket> = None;
     let mut sock_v6: Option<Socket> = None;
-    let mut joined_v4: Vec<Ipv4Addr> = Vec::new();
+    // (local address, ifindex): the same IP on a new ifindex is a different netdev.
+    let mut joined_v4: Vec<(Ipv4Addr, u32)> = Vec::new();
     let mut joined_ifindexes: Vec<u32> = Vec::new();
     // Cache of the AnswerSet snapshot last used to compute multicast joins.
     // refresh_memberships is expensive (getifaddrs + /sys read) so we only
@@ -346,7 +347,7 @@ fn refresh_memberships(
     sock_v4: Option<&Socket>,
     sock_v6: Option<&Socket>,
     state: &RwLock<AnswerSet>,
-    joined_v4: &mut Vec<Ipv4Addr>,
+    joined_v4: &mut Vec<(Ipv4Addr, u32)>,
     joined_ifindexes: &mut Vec<u32>,
     force: bool,
 ) {
@@ -364,7 +365,7 @@ fn refresh_memberships(
         })
         .unwrap_or_default();
 
-    let mut want_v4: Vec<Ipv4Addr> = v4.iter().map(|a| a.addr).collect();
+    let mut want_v4: Vec<(Ipv4Addr, u32)> = v4.iter().map(|a| (a.addr, a.ifindex)).collect();
     want_v4.sort_unstable();
     want_v4.dedup();
     let mut want_idx = mdns::preferred_iface_indexes(&allow, &skip);
@@ -373,7 +374,7 @@ fn refresh_memberships(
 
     if let Some(sock) = sock_v4 {
         if force || *joined_v4 != want_v4 {
-            for ip in joined_v4.iter() {
+            for (ip, _) in joined_v4.iter() {
                 let _ = sock.leave_multicast_v4(&MDNS_GROUP_V4, ip);
             }
             joined_v4.clear();
@@ -386,8 +387,8 @@ fn refresh_memberships(
                             a.ifindex,
                             a.addr
                         );
-                        if !joined_v4.contains(&a.addr) {
-                            joined_v4.push(a.addr);
+                        if !joined_v4.contains(&(a.addr, a.ifindex)) {
+                            joined_v4.push((a.addr, a.ifindex));
                         }
                     }
                     Err(e) => log::warn!(
@@ -675,7 +676,7 @@ fn normalize_lookup_name(name: &str) -> String {
     n
 }
 
-fn encode_name(name: &str) -> Vec<u8> {
+pub(crate) fn encode_name(name: &str) -> Vec<u8> {
     let trimmed = name.trim_end_matches('.');
     let mut out = Vec::new();
     if trimmed.is_empty() {
@@ -692,7 +693,7 @@ fn encode_name(name: &str) -> Vec<u8> {
     out
 }
 
-fn read_name(packet: &[u8], pos: &mut usize) -> Option<String> {
+pub(crate) fn read_name(packet: &[u8], pos: &mut usize) -> Option<String> {
     let mut labels = Vec::new();
     let mut jumped = false;
     let mut cursor = *pos;
